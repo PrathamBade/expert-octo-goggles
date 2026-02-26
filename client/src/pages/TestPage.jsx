@@ -5,6 +5,9 @@ import Timer from "../components/Timer";
 import ProgressBar from "../components/ProgressBar";
 import QuestionCard from "../components/QuestionCard";
 import BehaviorTracker from "../components/BehaviorTracker";
+import { useMouseBehavior } from "../hooks/useMouseBehavior";
+import { useAccessibility } from "../context/AccessibilityContext";
+import AdhdDetectionModal from "../components/AdhdDetectionModal";
 
 function TestPage() {
   const navigate = useNavigate();
@@ -21,8 +24,28 @@ function TestPage() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [notification, setNotification] = useState(null);
+  const [trackerReady, setTrackerReady] = useState(false);
   const questionStartTime = useRef(Date.now());
+  const { setAdhdFocus } = useAccessibility();
+const [showAdhdModal, setShowAdhdModal] = useState(false);
 
+const handleErraticMouse = useCallback((changeCount) => {
+  console.log(`⚠️ Erratic mouse detected: ${changeCount} direction changes`);
+  setShowAdhdModal(true);
+}, []);
+
+const { resetTrigger } = useMouseBehavior(handleErraticMouse);
+
+const handleAdhdConfirm = () => {
+  setAdhdFocus(true);
+  setShowAdhdModal(false);
+  resetTrigger();
+};
+
+const handleAdhdDismiss = () => {
+  setShowAdhdModal(false);
+  resetTrigger();
+};
   // Redirect if no session
   useEffect(() => {
     if (!studentId || !sessionId) navigate("/");
@@ -134,8 +157,45 @@ function TestPage() {
         studentId={studentId}
         sessionId={sessionId}
         onTimerAdjustment={handleTimerAdjustment}
+        onTrackerReady={() => setTrackerReady(true)}
       />
-
+      {/* Loading overlay until tracker is ready */}
+      {!trackerReady && (
+        <div style={{
+          position: "fixed",
+          top: 0, left: 0,
+          width: "100vw", height: "100vh",
+          background: "rgba(255, 248, 240, 0.95)",
+          zIndex: 2000,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: "16px"
+        }}>
+          <div style={{ fontSize: "4rem" }}>🧠</div>
+          <h2 style={{ color: "#d9623f" }}>Setting up your test...</h2>
+          <p style={{ color: "#7a5c4a", textAlign: "center", maxWidth: "300px" }}>
+            We are loading the focus tracking system. This usually takes 10–20 seconds.
+          </p>
+          <div style={{
+            width: "200px",
+            height: "8px",
+            background: "#f0ddd0",
+            borderRadius: "999px",
+            overflow: "hidden"
+          }}>
+            <div style={{
+              height: "100%",
+              width: "60%",
+              background: "linear-gradient(90deg, #f4845f, #f9b49a)",
+              borderRadius: "999px",
+              animation: "pulse 1.5s ease-in-out infinite"
+            }} />
+          </div>
+          <p style={{ fontSize: "0.85rem", color: "#aaa" }}>Please allow camera access when prompted</p>
+        </div>
+      )}
       {/* Notification Banner */}
       {notification && (
         <div style={{
@@ -216,6 +276,12 @@ function TestPage() {
           </button>
         </div>
       )}
+      {showAdhdModal && (
+    <AdhdDetectionModal
+      onConfirm={handleAdhdConfirm}
+      onDismiss={handleAdhdDismiss}
+     />
+        )}
     </div>
   );
 }

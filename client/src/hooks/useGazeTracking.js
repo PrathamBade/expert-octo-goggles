@@ -1,9 +1,11 @@
 import { useEffect, useRef, useCallback } from "react";
 
-export function useGazeTracking(onGazeAway, onFaceNotDetected, videoElementRef) {
-  const detectorRef = useRef(null);
+let detectorInstance = null;
+
+export function useGazeTracking(onGazeAway, onFaceNotDetected, videoElementRef, onReady) {
   const intervalRef = useRef(null);
   const streamRef = useRef(null);
+  const gazeAwayCountRef = useRef(0); // require multiple detections before triggering
 
   const stopTracking = useCallback(() => {
     clearInterval(intervalRef.current);
@@ -17,65 +19,103 @@ export function useGazeTracking(onGazeAway, onFaceNotDetected, videoElementRef) 
 
     const startTracking = async () => {
       try {
-        // Request camera first so user sees the permission popup
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-        if (!isMounted) { stream.getTracks().forEach(t => t.stop()); return; }
-        streamRef.current = stream;
-
-        // Attach stream to the visible video element passed from TestPage
-        if (videoElementRef && videoElementRef.current) {
-          videoElementRef.current.srcObject = stream;
-        }
-
-        // Dynamically import TensorFlow to avoid blocking UI
         const tf = await import("@tensorflow/tfjs");
         const faceLandmarksDetection = await import("@tensorflow-models/face-landmarks-detection");
 
         await tf.setBackend("webgl");
         await tf.ready();
+        console.log("✅ TensorFlow WebGL ready");
 
-        const model = faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh;
-        const detectorConfig = {
-          runtime: "mediapipe",
-          solutionPath: "https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh",
-          refineLandmarks: false,
-        };
-        detectorRef.current = await faceLandmarksDetection.createDetector(model, detectorConfig);
+        if (!detectorInstance) {
+          const model = faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh;
+          detectorInstance = await faceLandmarksDetection.createDetector(model, {
+            runtime: "tfjs",
+            refineLandmarks: true, // needed for accurate iris tracking
+            maxFaces: 1,
+          });
+          console.log("✅ FaceMesh loaded");
+        }
 
         if (!isMounted) return;
 
-        // Run detection every 2 seconds
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        if (!isMounted) { stream.getTracks().forEach(t => t.stop()); return; }
+        streamRef.current = stream;
+
+        if (videoElementRef?.current) {
+          videoElementRef.current.srcObject = stream;
+          // Wait for video to be ready
+          await new Promise((resolve) => {
+            videoElementRef.current.onloadedmetadata = resolve;
+          });
+        }
+
+        if (onReady) onReady();
+        console.log("✅ Camera ready, gaze tracking active");
+
         intervalRef.current = setInterval(async () => {
-          if (!isMounted || !detectorRef.current || !videoElementRef?.current) return;
+          if (!isMounted || !detectorInstance || !videoElementRef?.current) return;
+
+          const video = videoElementRef.current;
+          if (video.readyState < 2) return; // video not ready yet
+
           try {
-            const faces = await detectorRef.current.estimateFaces(videoElementRef.current);
+            const faces = await detectorInstance.estimateFaces(video);
 
             if (faces.length === 0) {
-              onFaceNotDetected();
+              gazeAwayCountRef.current += 1;
+              console.log(`⚠️ No face detected (${gazeAwayCountRef.current})`);
+              if (gazeAwayCountRef.current >= 2) {
+                onFaceNotDetected();
+                gazeAwayCountRef.current = 0;
+              }
               return;
             }
 
+            gazeAwayCountRef.current = 0; // reset on face found
             const keypoints = faces[0].keypoints;
-            const noseTip = keypoints.find((k) => k.name === "noseTip");
-            const leftEye = keypoints.find((k) => k.name === "leftEye");
-            const rightEye = keypoints.find((k) => k.name === "rightEye");
+            const videoWidth = video.videoWidth;
+            const videoHeight = video.videoHeight;
 
-            if (noseTip && leftEye && rightEye) {
-              const eyeCenterX = (leftEye.x + rightEye.x) / 2;
-              const eyeCenterY = (leftEye.y + rightEye.y) / 2;
-              const gazeOffsetX = Math.abs(noseTip.x - eyeCenterX);
-              const gazeOffsetY = Math.abs(noseTip.y - eyeCenterY);
-              if (gazeOffsetX > 40 || gazeOffsetY > 30) {
-                onGazeAway();
-              }
+            // --- METHOD: Use face bounding box center vs video center ---
+            // This is more reliable than nose/eye math
+            const xCoords = keypoints.map(k => k.x);
+            const yCoords = keypoints.map(k => k.y);
+            const faceMinX = Math.min(...xCoords);
+            const faceMaxX = Math.max(...xCoords);
+            const faceMinY = Math.min(...yCoords);
+            const faceMaxY = Math.max(...yCoords);
+
+            const faceCenterX = (faceMinX + faceMaxX) / 2;
+            const faceCenterY = (faceMinY + faceMaxY) / 2;
+
+            const videoCenterX = videoWidth / 2;
+            const videoCenterY = videoHeight / 2;
+
+            // Allow 35% deviation from center before flagging
+            const thresholdX = videoWidth * 0.35;
+            const thresholdY = videoHeight * 0.35;
+
+            const deviationX = Math.abs(faceCenterX - videoCenterX);
+            const deviationY = Math.abs(faceCenterY - videoCenterY);
+
+            console.log(`Face center: (${faceCenterX.toFixed(0)}, ${faceCenterY.toFixed(0)}) | Video center: (${videoCenterX}, ${videoCenterY}) | Deviation: (${deviationX.toFixed(0)}, ${deviationY.toFixed(0)})`);
+
+            if (deviationX > thresholdX || deviationY > thresholdY) {
+              console.log("⚠️ Gaze away — face not centered");
+              onGazeAway();
+            } else {
+              console.log("✅ Looking at screen");
             }
+
           } catch (err) {
             console.warn("Detection error:", err.message);
           }
-        }, 2000);
+        }, 5000);
 
       } catch (err) {
         console.warn("Gaze tracking unavailable:", err.message);
+        if (onReady) onReady();
       }
     };
 
